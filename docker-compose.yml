@@ -1,10 +1,19 @@
 services:
+  ecommerce-ui:
+    build:
+      context: ./ecommerce-ui
+      dockerfile: Dockerfile
+      args:
+        VITE_API_URL: ${VITE_API_URL:-http://localhost:8080}
+    ports:
+      - "5173:80"
+    depends_on:
+      gateway:
+        condition: service_healthy
   product-service:
     build:
       context: ./product-service
       dockerfile: Dockerfile
-    ports:
-      - "3000:3000"
     environment:
       # jadi hostname DB harus nama service-nya di network Compose.
       - DB_HOST=product-db
@@ -16,12 +25,177 @@ services:
       product-db:
         condition: service_healthy
     healthcheck:
-      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:3000/health"]
+      test: ["CMD", "node", "-e", "fetch('http://localhost:3000/health').then((response) => process.exit(response.ok ? 0 : 1)).catch(() => process.exit(1))"]
       interval: 10s
       timeout: 5s
       retries: 5
-      start_period: 10s
-
+  cart-service:
+    build:
+      context: ./cart-service
+      dockerfile: Dockerfile
+    environment:
+      DB_CONNECTION: pgsql
+      DB_HOST: cart-db
+      DB_PORT: 5432
+      DB_DATABASE: cartdb
+      DB_USERNAME: appuser
+      DB_PASSWORD: apppassword
+      PRODUCT_SERVICE_HOST: http://product-service:3000
+      LOG_CHANNEL: stderr
+    depends_on:
+      cart-db:
+        condition: service_healthy
+      product-service:
+        condition: service_healthy
+  cart-db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: cartdb
+      POSTGRES_USER: appuser
+      POSTGRES_PASSWORD: apppassword
+    volumes:
+      - cart-db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U appuser -d cartdb"]
+      interval: 10s
+      retries: 5
+      timeout: 5s
+  review-service:
+    build:
+      context: ./review-service
+      dockerfile: Dockerfile
+    env_file:
+      - ./review-service/.env
+    environment:
+      HOST: 0.0.0.0
+      PORT: "3002"
+      FLASK_DEBUG: "1"
+      PRODUCT_SERVICE_URL: http://product-service:3000
+    depends_on:
+      review-db:
+        condition: service_healthy
+      product-service:
+        condition: service_healthy
+  order-service:
+    build:
+      context: ./order-service
+      dockerfile: Dockerfile
+    environment:
+      APP_ENV: production
+      APP_DEBUG: "false"
+      APP_URL: http://localhost:3003
+      DB_CONNECTION: sqlite
+      DB_DATABASE: /data/orders.sqlite
+      PORT: "3003"
+    volumes:
+      - order-db-data:/data
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "php",
+          "-r",
+          "exit(@file_get_contents('http://127.0.0.1:3003/up') === false ? 1 : 0);",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+  gateway:
+    build:
+      context: ./gateway
+      dockerfile: Dockerfile
+    ports:
+      - "8080:8080"
+    environment:
+      HOST: 0.0.0.0
+      PORT: "8080"
+      PRODUCT_URL: http://product-service:3000
+      CART_URL: http://cart-service:3001
+      REVIEW_URL: http://review-service:3002
+      ORDER_URL: http://order-service:3003
+      AUTH_SERVICE_URL: http://auth-service:4000
+      JWT_PUBLIC_KEY_PATH: /run/auth-keys/public.pem
+      JWT_ISSUER: https://adulshop.local/auth
+      JWT_AUDIENCE: adulshop-api
+      JWT_ACCESS_TTL_SECONDS: "900"
+      CORS_ALLOWED_ORIGINS: http://localhost:5173,http://127.0.0.1:5173
+    volumes:
+      - auth-signing-keys:/run/auth-keys:ro
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://localhost:8080/health').then((response) => process.exit(response.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    depends_on:
+      product-service:
+        condition: service_healthy
+      cart-service:
+        condition: service_started
+      review-service:
+        condition: service_started
+      order-service:
+        condition: service_healthy
+      auth-service:
+        condition: service_healthy
+  auth-service:
+    build:
+      context: ./auth-service
+      dockerfile: Dockerfile
+    environment:
+      NODE_ENV: development
+      PORT: "4000"
+      AUTH_DATABASE_URL: postgresql://auth_app:${AUTH_DB_PASSWORD:?Run npm --prefix auth-service run env:local}@auth-db:5432/auth_db
+      JWT_PRIVATE_KEY_PATH: /run/auth-keys/private.pem
+      JWT_PUBLIC_KEY_PATH: /run/auth-keys/public.pem
+      JWT_ALLOW_DEV_KEY_GENERATION: "true"
+      JWT_ISSUER: https://adulshop.local/auth
+      JWT_AUDIENCE: adulshop-api
+      JWT_ACCESS_TTL_SECONDS: "900"
+      REFRESH_TOKEN_TTL_SECONDS: "2592000"
+      AUTH_LEGACY_USER_ID_START: "6"
+      AUTH_COOKIE_SAMESITE: lax
+      CORS_ALLOWED_ORIGINS: http://localhost:5173,http://127.0.0.1:5173
+      AUTH_LOGIN_FAILURE_WINDOW_SECONDS: ${AUTH_LOGIN_FAILURE_WINDOW_SECONDS:-900}
+      AUTH_LOGIN_BLOCK_SECONDS: ${AUTH_LOGIN_BLOCK_SECONDS:-30}
+      AUTH_REGISTER_RATE_LIMIT: "5"
+      ARGON2_MEMORY_COST_KIB: "65536"
+      ARGON2_TIME_COST: "3"
+      ARGON2_PARALLELISM: "1"
+    volumes:
+      - auth-signing-keys:/run/auth-keys
+    depends_on:
+      auth-db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://localhost:4000/health').then((response) => process.exit(response.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+  auth-db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: auth_db
+      POSTGRES_USER: auth_app
+      POSTGRES_PASSWORD: ${AUTH_DB_PASSWORD:?Run npm --prefix auth-service run env:local}
+    volumes:
+      - auth-db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U auth_app -d auth_db"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+  review-db:
+    image: mongo:7
+    env_file:
+      - ./review-service/.env
+    volumes:
+      - review-db-data:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      interval: 10s
+      retries: 5
+      start_period: 20s
+      timeout: 5s
   product-db:
     image: mysql:8.0
     environment:
@@ -39,113 +213,10 @@ services:
       timeout: 5s
       retries: 5
 
-  cart-service:
-    build:
-      context: ./cart-service
-      dockerfile: Dockerfile
-    ports:
-      - "3001:3001"
-    environment:
-      PORT: 3001
-      APP_KEY: ${CART_APP_KEY:-}
-      APP_ENV: local
-      APP_DEBUG: "false"
-      APP_URL: http://localhost:3001
-      DB_CONNECTION: pgsql
-      DB_HOST: cart-db
-      DB_PORT: 5432
-      DB_DATABASE: cartdb
-      DB_USERNAME: appuser
-      DB_PASSWORD: apppassword
-      LOG_CHANNEL: stderr
-    depends_on:
-      cart-db:
-        condition: service_healthy
-    command:
-      - sh
-      - -c
-      - if [ -z "$$APP_KEY" ]; then export APP_KEY="$$(php artisan key:generate --show)"; fi; php artisan migrate --force && exec php artisan serve --host=0.0.0.0 --port="$${PORT:-3001}"
-    healthcheck:
-      test: ["CMD", "php", "-r", "exit(@file_get_contents('http://127.0.0.1:3001/up') === false ? 1 : 0);"]
-      interval: 10s
-      timeout: 5s
-      retries: 5
-      start_period: 30s
-
-  cart-db:
-    image: postgres:16-alpine
-    environment:
-      POSTGRES_DB: cartdb
-      POSTGRES_USER: appuser
-      POSTGRES_PASSWORD: apppassword
-    ports:
-      - "5432:5432"
-    volumes:
-      - cart-db-data:/var/lib/postgresql/data
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U appuser -d cartdb"]
-      interval: 10s
-      timeout: 5s
-      retries: 5
-
-  order-service:
-    build:
-      context: ./order-service
-      dockerfile: Dockerfile
-    ports:
-      - "3003:3003"
-    environment:
-      PORT: 3003
-      APP_KEY: ${ORDER_APP_KEY:-}
-      APP_ENV: local
-      APP_DEBUG: "false"
-      APP_URL: http://localhost:3003
-      CART_SERVICE_URL: http://cart-service:3001
-      PRODUCT_SERVICE_URL: http://product-service:3000
-      DB_CONNECTION: mysql
-      DB_HOST: order-db
-      DB_PORT: 3306
-      DB_DATABASE: orderdb
-      DB_USERNAME: orderuser
-      DB_PASSWORD: orderpassword
-      LOG_CHANNEL: stderr
-    command:
-      - sh
-      - -c
-      - if [ -z "$$APP_KEY" ]; then export APP_KEY="$$(php artisan key:generate --show)"; fi; php artisan migrate --force && exec php artisan serve --host=0.0.0.0 --port="$${PORT:-3003}"
-    depends_on:
-      order-db:
-        condition: service_healthy
-      cart-service:
-        condition: service_healthy
-      product-service:
-        condition: service_healthy
-    healthcheck:
-      test: ["CMD", "php", "-r", "exit(@file_get_contents('http://127.0.0.1:3003/health') === false ? 1 : 0);"]
-      interval: 10s
-      timeout: 5s
-      retries: 5
-      start_period: 30s
-
-  order-db:
-    image: mysql:8.0
-    environment:
-      MYSQL_DATABASE: orderdb
-      MYSQL_USER: orderuser
-      MYSQL_PASSWORD: orderpassword
-      MYSQL_ROOT_PASSWORD: orderrootpassword
-    ports:
-      - "3307:3306"
-    volumes:
-      - order-mysql-data:/var/lib/mysql
-    healthcheck:
-      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -u root -p$$MYSQL_ROOT_PASSWORD --silent"]
-      interval: 10s
-      timeout: 5s
-      retries: 5
-      start_period: 20s
-
 volumes:
   product-db-data:
   cart-db-data:
-  order-mysql-data:
+  review-db-data:
+  order-db-data:
+  auth-db-data:
+  auth-signing-keys:

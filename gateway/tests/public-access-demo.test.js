@@ -1,0 +1,27 @@
+const assert = require('node:assert/strict')
+const test = require('node:test')
+const { runPublicAccessDemo, summarize } = require('../demo/public-access-demo')
+
+test('public access demo uses mock responses only and reports each scenario separately', () => {
+  const results = runPublicAccessDemo()
+  const summary = summarize(results)
+  assert.equal(summary.total, 19)
+  assert.equal(summary.pass, 19)
+  assert.equal(summary.fail, 0)
+  assert.equal(summary.blocked, 0)
+  assert.ok(results.every((result) => result.source === 'MOCK SIMULATION'))
+  assert.ok(results.every((result) => result.actualStatus === result.expectedStatus))
+  assert.ok(results.every((result) => result.authorization))
+})
+
+test('demo covers public, protected, role injection, and cross-owner cases', () => {
+  const results = runPublicAccessDemo()
+  const find = (id) => results.find((result) => result.id === id)
+  assert.equal(find('public-products').actualStatus, 200)
+  assert.equal(find('private-profile').actualStatus, 401)
+  assert.equal(find('private-cart-update').method, 'PUT')
+  assert.equal(find('private-order-delete').method, 'DELETE')
+  assert.equal(find('security-role-injection').actualStatus, 422)
+  assert.equal(find('security-cart-owner').actualStatus, 403)
+  assert.equal(find('security-order-owner').actualStatus, 404)
+})

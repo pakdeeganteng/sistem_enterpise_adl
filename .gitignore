@@ -2,3 +2,6 @@
 **/.env.*
 !**/.env.example
 !order-service/.env.testing
+
+node_modules/
+dist/
